@@ -1,25 +1,111 @@
 # DarwinBoot
 
-UEFI XNU loader with packed RAM disk handoff support.
+UEFI XNU loader with packed RAM disk handoff support. This checkout is the fork
+`https://github.com/TongHuaQWQ/DarwinBoot.git`, based on upstream `https://github.com/UniXNU/DarwinBoot.git`
+(upstream revision `3c75734`).
 
-The Mach-O parser accepts arm64 and arm64e MH_EXECUTE kernels, including
-the capability bits in the arm64e CPU subtype. XNU initializes pointer
-authentication and applies its own chained fixups. MH_FILESET input is
-still unsupported by this loader.
+## 1. What this is
 
-UniXNU passes the selected boot entry's arguments to DarwinBoot, which copies
-them into XNU's command line and prints `DARWINBOOT: command line:` before
-handoff. The top green bar marks `DarwinEnter` before cache maintenance,
-MMU shutdown and the branch to XNU. Follow the
-[boot argument workflow](https://unixnu.com/xnu/boot-arguments#apply-arguments)
-and [green-bar diagnosis](https://unixnu.com/guide/debugging#green-bar).
+`DarwinBootPkg` is an EDK2 DXE driver that takes over from the UniXNU boot manager and boots XNU: it
+reads the payload volume's `kernel.macho` (plain, or `kernel.macho.lzma` next to it when the payload
+sets `compress_kernel`), parses the Mach-O header and segments, builds the `/chosen` device-tree node
+and the memory map the kernel expects, and enters the kernel at EL1 after cache maintenance, MMU
+shutdown and its own exit of boot services.
 
-Build and interface details: [documentation](https://unixnu.com/reference/components).
-Sources and dependencies: [catalog](https://unixnu.com/reference/components).
+It belongs to the **firmware** stage: it is linked into the firmware volume (`boot_a`), so it is part
+of the same image as UEFI and the UniXNU menu, not of the kernel. The kernel it loads comes from the
+payload in `vendor_boot_a`.
 
-The optional `kernel.macho.vroot` sidecar carries up to 128 MiB of signed root
-policies. The loader checks its envelope and supplies its physical range as
-`/chosen/memory-map/RootPolicies`. XNU authenticates the policies using an owner
-anchor compiled into the source storage runtime. This handoff is independent
-of the Data RAM disk, GPU addon and Apple trust cache. The new handoff has not
+Fork deltas (why this is not upstream): a prelinked macOS kernel is a kernel collection larger than
+the `vendor_boot` partition, so this loader reads `"<path>.lzma"` and accepts collection-sized images
+(`ReadKernel`, `Driver/Lzma/`). Upstream has neither.
+
+## 2. Where it sits
+
+| Consumer | Pin | Where |
+| --- | --- | --- |
+| core `TongHuaQWQ/UniXNU` | submodule `drivers/DarwinBoot` → `https://github.com/TongHuaQWQ/DarwinBoot.git`; catalog `revision = "80d1695e9b8f8f83d94ecd04b0d702706dd0f0c9"`, `path = "drivers/DarwinBoot"`, `build_stage = "firmware"` | `UniXNU/.gitmodules` (with the fork reason in a comment), `UniXNU/components.toml` (`id = "DarwinBoot"`) |
+| device `TongHuaQWQ/macOS-ForUke` | no pin of its own: the directory arrives as the core's submodule and is added to the firmware build path — `packages = [… "{tree}/drivers/DarwinBoot" …]`; the payload selects it with `loader = "firmware"` and `compress_kernel = true` | `board.toml` `[firmware]`, `[payload]` |
+| the device tree it is matched from | `uefi-uke` DSC/FDF includes the DarwinBoot INF (`DarwinBootPkg/Driver/DarwinBoot.inf`) | the UEFI repository's `Platforms/Xiaomi/ukePkg/uke.dsc` |
+
+What depends on it downstream: `UniXNU.efi` calls its boot protocol with the selected entry's
+arguments; XNU receives the command line, `/chosen`, the ADT, the trust cache and the packed RAM disk
+from it. It links into the **firmware volume**, not into a kernel archive.
+
+## 3. Dependencies
+
+| Input | Comes from | Without it |
+| --- | --- | --- |
+| EDK2 / Mu-Silicium tree with the FDT and other base libraries | `feeds.toml` `edk2` = `microsoft/mu_basecore` @ `release/202608` plus the UEFI tree, `--edk2 DIR` / `UNIXNU_EDK2` | Nothing compiles: the package has no build system of its own, only `DarwinBoot.dsc`. |
+| The target firmware package (`uefi-<device>`) that lists the INF in its DSC/FDF | The port's UEFI repository, `--uefi DIR` / `UNIXNU_UEFI`. **For uke it is not published** — `macOS-ForUke/firmware/*.patch` carry the changes on top of `Project-Silicium/Mu-Silicium` | No firmware volume is produced, so the loader never reaches a boot image. |
+| LZMA decoder | **Vendored** in `DarwinBootPkg/Driver/Lzma/` (7-Zip `LzmaDec.c`), listed in the INF | Only the compressed path fails; a plain `MH_EXECUTE` kernel still loads. A collection does not fit uncompressed (132.8 MiB for 25F84 against a 96 MiB `vendor_boot_a`). |
+| A payload FAT volume containing `kernel.macho` (+ `.lzma`, ADT, optional trust cache and Data seed) | The `unixnu build payload` step of the device repository (`[payload] volume`, `size_mib`, `kernel_args`) | `Boot()` gets no kernel path and returns `EFI_INVALID_PARAMETER`. |
+| The ADT / device tree the kernel is handed | Generated by the device repository's ADT step (`[payload.adt]`, `[device_tree]`) | XNU has no hardware description; it cannot find CPU, DRAM or the RAM disk. |
+| A signed root policy bundle (`kernel.macho.vroot`) | Optional sidecar, up to 128 MiB, from the device repository's verified-root track | The loader simply does not publish `/chosen/memory-map/RootPolicies`; nothing else changes. |
+| Host `clang` for the host tests | Xcode or LLVM; the macOS-only test builds a `.dylib` | `Test/test-kernel-parser.py` does not run (it needs a macOS host); `Test/test-packed-ramdisk.py` runs anywhere. |
+
+## 4. Build and use
+
+There is no standalone build: the loader is built as part of the firmware volume, from the core
+checkout with the device repository:
+
+```sh
+./unixnu defconfig <device>_defconfig -D ../UniXNU-<device>
+./unixnu build firmware --uefi ../uefi-<device> -D ../UniXNU-<device>
+./unixnu bootimg -D ../UniXNU-<device> --uefi ../uefi-<device> --dtb <firmware.dtb>
+```
+
+For uke that is the `[firmware]` block of its `board.toml`
+(`config = "uke"`, `dsc = "Platforms/Xiaomi/ukePkg/uke.dsc"`,
+`fd = "Build/ukePkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"`), and the resulting FD is flashed to
+`boot_a` / packed into `boot.img`.
+
+Host tests (no firmware build needed):
+
+```sh
+python3 Test/test-packed-ramdisk.py     # passes on Linux: real C parser/copy, sparse round-trip,
+                                        # 1 TiB boundary and 13 refusal cases
+python3 Test/test-kernel-parser.py      # macOS only: compiles the production parser into a .dylib
+```
+
+`Test/window-size.c` and `Test/packed_ramdisk.py` are the helpers those tests import; `Test/Validation.inf`
+with `Test/Validation.c` and `Test/Kernel.S` is the EDK2-side validation application;
+`Test/make-fixtures.py` regenerates the fixtures.
+
+At runtime the loader prints `DARWINBOOT: command line:` before handoff, and the top green bar marks
+`DarwinEnter` after cache maintenance, MMU shutdown and the branch to XNU. See the
+[boot argument workflow](https://unixnu.com/xnu/boot-arguments#apply-arguments) and
+[green-bar diagnosis](https://unixnu.com/guide/debugging#green-bar).
+
+## 5. See also
+
+- [Port a device](https://unixnu.com/zh/porting/steps) — step 5 (hardware description and firmware) and
+  step 7 (build and boot);
+- [UEFI firmware integration](https://unixnu.com/zh/porting/uefi-firmware#required-integration) — the
+  DSC/FDF requirements this driver is part of;
+- [Payload concept](https://unixnu.com/zh/concepts/payload), [boot chain](https://unixnu.com/zh/concepts/boot-chain),
+  [prelink](https://unixnu.com/zh/concepts/prelink);
+- the [component catalog](https://unixnu.com/zh/reference/components) and, in the core repository,
+  `docs/drivers/darwin-boot.md`; the device records are `macOS-ForUke/porting.toml` (area
+  `firmware`) and `macOS-ForUke/docs/STATE.md`.
+
+## Behaviour notes
+
+The Mach-O parser accepts arm64 and arm64e `MH_EXECUTE` kernels, including the capability bits in the
+arm64e CPU subtype. XNU initializes pointer authentication and applies its own chained fixups. A kernel
+collection is accepted as filetype 12 only when the Mach-O header sits at offset 0 (`DarwinBoot.c`:
+`ParseKernelHeader` allows `filetype == 12` for a zero header offset, `ParseKernel` then walks the
+collection's members) — so the *upstream* README's "MH_FILESET input is unsupported" holds for
+collections nested behind a wrapper, but not for the flat image `emit_prelink.py` writes.
+
+UniXNU passes the selected boot entry's arguments to DarwinBoot, which copies them into XNU's command
+line and prints `DARWINBOOT: command line:` before handoff.
+
+The optional `kernel.macho.vroot` sidecar carries up to 128 MiB of signed root policies. The loader
+checks its envelope and supplies its physical range as `/chosen/memory-map/RootPolicies`. XNU
+authenticates the policies using an owner anchor compiled into the source storage runtime. This
+handoff is independent of the Data RAM disk, GPU addon and Apple trust cache. The new handoff has not
 yet been built or exercised.
+
+Build and interface details: [documentation](https://unixnu.com/reference/components). Sources and
+dependencies: [catalog](https://unixnu.com/reference/components).
