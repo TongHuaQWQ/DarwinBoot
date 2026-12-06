@@ -1,5 +1,10 @@
 # DarwinBoot
 
+> **Fork notice (`TongHuaQWQ/DarwinBoot`, branch `r16-uke`)**: Based on `UniXNU/DarwinBoot@59fcf5d` (PR #8 dynamic memory window & loader-inputs reclaim), with two additions hardware-verified on Xiaomi Pad 7 (`uke`, SM7675, 8 GiB RAM, macOS 27.3 `26C5035r` at **7.20 GiB / 7.73 GB** usable RAM):
+>
+> 1. **`.lzma` compressed kernel support** (`DarwinBootPkg/Driver/Lzma/` + `ReadKernel()`): allows loading `kernel.macho.lzma` collections cleanly.
+> 2. **`DarwinDynamicHighWindowSize()` `EfiBootServicesData` accounting** (`MemoryWindow.h`): includes reclaimable `EfiBootServicesData` descriptors when sizing the high-DRAM dynamic window (+136 MiB recovered on `uke`).
+
 UEFI XNU loader with packed RAM disk handoff support.
 
 The Mach-O parser accepts arm64 and arm64e MH_EXECUTE kernels, including

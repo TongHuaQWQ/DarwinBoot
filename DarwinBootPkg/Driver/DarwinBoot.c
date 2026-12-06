@@ -21,12 +21,15 @@
 #include "WindowSize.h"
 #include "MemoryWindow.h"
 #include "LoaderInputs.h"
+#include "Lzma/DarwinBootLzma.h"
 
-#define WINDOW_SIZE  SIZE_256MB
-#define BLOCK_SIZE   SIZE_2MB
+#define WINDOW_SIZE        SIZE_256MB
+#define BLOCK_SIZE         SIZE_2MB
 // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
 // below still bounds the kernel with everything placed after it.
-#define KERNEL_LIMIT SIZE_256MB
+#define KERNEL_LIMIT       SIZE_256MB
+#define KERNEL_IMAGE_LIMIT KERNEL_LIMIT
+#define KERNEL_LZMA_LIMIT  SIZE_64MB
 #define MAX_SEGMENTS 64
 
 typedef struct {
@@ -126,6 +129,115 @@ Done:
   if (Info != NULL) { FreePool (Info); }
   File->Close (File);
   if (EFI_ERROR (Status) && (*Data != NULL)) { FreePool (*Data); *Data = NULL; }
+  return Status;
+}
+
+STATIC
+BOOLEAN
+LzmaSuffix (
+  CONST CHAR16  *Path
+  )
+{
+  UINTN  Chars;
+
+  Chars = StrLen (Path);
+  return (Chars >= 5) && (StrCmp (Path + Chars - 5, L".lzma") == 0);
+}
+
+STATIC
+EFI_STATUS
+DecompressKernel (
+  VOID   *Compressed,
+  UINTN  CompressedSize,
+  VOID   **Image,
+  UINTN  *ImageSize
+  )
+{
+  EFI_STATUS  Status;
+  UINT64      RawSize;
+
+  RawSize = 0;
+  Status  = DarwinBootLzmaGetInfo (Compressed, CompressedSize, &RawSize);
+  if (EFI_ERROR (Status) || (RawSize == 0) || (RawSize > KERNEL_IMAGE_LIMIT)) {
+    Print (L"DARWINBOOT: compressed kernel size %lu rejected (%r)\n", RawSize, Status);
+    return EFI_ERROR (Status) ? Status : EFI_BAD_BUFFER_SIZE;
+  }
+
+  *Image = AllocatePool ((UINTN)RawSize);
+  if (*Image == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = DarwinBootLzmaDecompress (Compressed, CompressedSize, *Image, (UINTN)RawSize);
+  if (EFI_ERROR (Status)) {
+    FreePool (*Image);
+    *Image = NULL;
+    Print (L"DARWINBOOT: compressed kernel rejected (%r)\n", Status);
+    return Status;
+  }
+
+  *ImageSize = (UINTN)RawSize;
+  Print (L"DARWINBOOT: kernel %lu bytes compressed to %lu\n", RawSize, (UINT64)CompressedSize);
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+ReadKernel (
+  EFI_FILE_PROTOCOL *Root,
+  CONST CHAR16      *Path,
+  VOID              **Image,
+  UINTN             *ImageSize
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       Length;
+  CHAR16      *LzmaPath;
+  VOID        *Compressed;
+  UINTN       CompressedSize;
+
+  *Image     = NULL;
+  *ImageSize = 0;
+  Compressed = NULL;
+  if (LzmaSuffix (Path)) {
+    Status = ReadFile (Root, Path, KERNEL_LZMA_LIMIT, &Compressed, &CompressedSize);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    Status = DecompressKernel (Compressed, CompressedSize, Image, ImageSize);
+    FreePool (Compressed);
+    return Status;
+  }
+
+  Status = ReadFile (Root, Path, KERNEL_IMAGE_LIMIT, Image, ImageSize);
+  if (!EFI_ERROR (Status) || (Status != EFI_NOT_FOUND)) {
+    return Status;
+  }
+
+  Length = StrSize (Path);
+  if ((Length / sizeof (CHAR16)) + 5 >= MAX_UINTN / sizeof (CHAR16)) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  LzmaPath = AllocatePool (Length + 6 * sizeof (CHAR16));
+  if (LzmaPath == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  CopyMem (LzmaPath, Path, Length);
+  StrCatS (LzmaPath, (Length / sizeof (CHAR16)) + 6, L".lzma");
+  CompressedSize = 0;
+  Status         = ReadFile (Root, LzmaPath, KERNEL_LZMA_LIMIT, &Compressed, &CompressedSize);
+  if (EFI_ERROR (Status)) {
+    Print (L"DARWINBOOT: %s and %s: %r\n", Path, LzmaPath, Status);
+    FreePool (LzmaPath);
+    return Status;
+  }
+
+  FreePool (LzmaPath);
+  Status = DecompressKernel (Compressed, CompressedSize, Image, ImageSize);
+  FreePool (Compressed);
   return Status;
 }
 
@@ -1046,7 +1158,7 @@ Boot (
   if (EFI_ERROR (Status)) { return Status; }
   Status = Fs->OpenVolume (Fs, &Root);
   if (EFI_ERROR (Status)) { return Status; }
-  Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
+  Status = ReadKernel (Root, Request->KernelPath, &Image, &ImageSize);
   if (EFI_ERROR (Status)) { goto Fail; }
   Status = ParseKernel (Image, ImageSize, &Kernel);
   if (EFI_ERROR (Status)) { goto Fail; }

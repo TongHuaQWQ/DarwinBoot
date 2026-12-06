@@ -16,6 +16,15 @@
   BootVideo.h
   DiagFont.h
   Entry.S
+  Lzma/DarwinBootLzma.c
+  Lzma/DarwinBootLzma.h
+  Lzma/LzmaDec.c
+  Lzma/LzmaDec.h
+  Lzma/7zTypes.h
+  Lzma/Compiler.h
+  Lzma/CpuArch.h
+  Lzma/Precomp.h
+  Lzma/UefiLzma.h
 
 [Packages]
   MdePkg/MdePkg.dec

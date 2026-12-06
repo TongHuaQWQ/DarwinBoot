@@ -469,7 +469,7 @@ DarwinDynamicHighWindowSize (
     return FallbackSize;
   }
   for (Offset = 0; Offset + Stride <= MapSize; Offset += Stride) {
-    if (!DarwinDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), FALSE, &Start, &End)) {
+    if (!DarwinOutsideDescriptorRange ((CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Offset), TRUE, &Start, &End)) {
       continue;
     }
     if (End <= 0x100000000ULL) { continue; }
